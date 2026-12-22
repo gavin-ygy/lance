@@ -173,16 +173,13 @@ impl StoredBatch {
     /// Common flat columns are accounted directly from their concrete Arrow
     /// arrays, avoiding the `ArrayData` materialization (`Vec<Buffer>` and
     /// nested `Vec<ArrayData>` allocations) that `to_data()` performs. Layouts
-    /// not covered by [`Self::fast_array_size`] fall back to a single
-    /// `to_data()` shared by both estimates.
+    /// not covered by [`Self::account_array`] fall back to a single `to_data()`
+    /// shared by both estimates.
     fn account_batch(batch: &RecordBatch, mut tracker: Option<&mut RetainedTracker<'_>>) -> usize {
         let mut estimated_size = std::mem::size_of::<RecordBatch>();
         for column in batch.columns() {
-            if let Some(size) = Self::fast_array_size(column.as_ref()) {
+            if let Some(size) = Self::account_array(column.as_ref(), tracker.as_deref_mut()) {
                 estimated_size += size;
-                if let Some(tracker) = tracker.as_deref_mut() {
-                    Self::fast_visit_buffers(column.as_ref(), tracker);
-                }
             } else {
                 let data = column.to_data();
                 estimated_size += Self::estimate_array_size(&data);
@@ -245,93 +242,97 @@ impl StoredBatch {
             + Self::null_bytes(array.nulls(), len)
     }
 
-    /// Slice-aware size of an array without materializing `ArrayData`, or
-    /// `None` for layouts that must go through the `to_data()` fallback.
+    /// Slice-aware size of an array without materializing `ArrayData`, charging
+    /// the buffers `walk_buffers(&array.to_data())` would visit when `tracker`
+    /// is given, or returning `None` for layouts that must go through the
+    /// `to_data()` fallback.
+    ///
+    /// One dispatch computes both the size and the buffer visits so adding a
+    /// layout cannot update one without the other. On `None` nothing has been
+    /// charged yet: `FixedSizeList` recurses before charging its own bitmap,
+    /// and the flat layouts below always succeed.
     ///
     /// Every formula mirrors `ArrayData::get_slice_memory_size` plus
     /// [`Self::view_data_buffers_size`] on the `ArrayData` that `to_data()`
     /// would build; keep them in sync if Arrow's layout accounting changes.
-    fn fast_array_size(array: &dyn Array) -> Option<usize> {
+    fn account_array(
+        array: &dyn Array,
+        mut tracker: Option<&mut RetainedTracker<'_>>,
+    ) -> Option<usize> {
         let len = array.len();
         if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
-            return Some(len.div_ceil(8) + Self::null_bytes(array.nulls(), len));
-        }
-        if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
-            return Some(Self::byte_array_size(array));
-        }
-        if let Some(array) = array.as_any().downcast_ref::<LargeStringArray>() {
-            return Some(Self::byte_array_size(array));
-        }
-        if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
-            return Some(Self::byte_array_size(array));
-        }
-        if let Some(array) = array.as_any().downcast_ref::<LargeBinaryArray>() {
-            return Some(Self::byte_array_size(array));
-        }
-        if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
-            return Some(Self::byte_view_size(array));
-        }
-        if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
-            return Some(Self::byte_view_size(array));
-        }
-        if let Some(array) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-            let child = Self::fast_array_size(array.values().as_ref())?;
-            return Some(child + Self::null_bytes(array.nulls(), len));
-        }
-        downcast_primitive_array!(
-            array => {
-                Some(Self::primitive_size(array))
-            }
-            _ => None
-        )
-    }
-
-    /// Visit the same buffers `walk_buffers(&array.to_data())` would visit.
-    ///
-    /// Call only when [`Self::fast_array_size`] returned `Some` for `array`:
-    /// falling back afterwards would charge a partially walked column twice.
-    fn fast_visit_buffers(array: &dyn Array, tracker: &mut RetainedTracker<'_>) {
-        if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
-            Self::charge_buffer(array.values().inner(), tracker);
-            Self::visit_nulls(array.nulls(), tracker);
-            return;
-        }
-        if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
-            Self::visit_byte_array(array, tracker);
-            return;
-        }
-        if let Some(array) = array.as_any().downcast_ref::<LargeStringArray>() {
-            Self::visit_byte_array(array, tracker);
-            return;
-        }
-        if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
-            Self::visit_byte_array(array, tracker);
-            return;
-        }
-        if let Some(array) = array.as_any().downcast_ref::<LargeBinaryArray>() {
-            Self::visit_byte_array(array, tracker);
-            return;
-        }
-        if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
-            Self::visit_byte_view(array, tracker);
-            return;
-        }
-        if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
-            Self::visit_byte_view(array, tracker);
-            return;
-        }
-        if let Some(array) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-            Self::visit_nulls(array.nulls(), tracker);
-            Self::fast_visit_buffers(array.values().as_ref(), tracker);
-            return;
-        }
-        downcast_primitive_array!(
-            array => {
+            let size = len.div_ceil(8) + Self::null_bytes(array.nulls(), len);
+            if let Some(tracker) = tracker {
                 Self::charge_buffer(array.values().inner(), tracker);
                 Self::visit_nulls(array.nulls(), tracker);
             }
-            _ => {}
-        );
+            return Some(size);
+        }
+        if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+            let size = Self::byte_array_size(array);
+            if let Some(tracker) = tracker {
+                Self::visit_byte_array(array, tracker);
+            }
+            return Some(size);
+        }
+        if let Some(array) = array.as_any().downcast_ref::<LargeStringArray>() {
+            let size = Self::byte_array_size(array);
+            if let Some(tracker) = tracker {
+                Self::visit_byte_array(array, tracker);
+            }
+            return Some(size);
+        }
+        if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
+            let size = Self::byte_array_size(array);
+            if let Some(tracker) = tracker {
+                Self::visit_byte_array(array, tracker);
+            }
+            return Some(size);
+        }
+        if let Some(array) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+            let size = Self::byte_array_size(array);
+            if let Some(tracker) = tracker {
+                Self::visit_byte_array(array, tracker);
+            }
+            return Some(size);
+        }
+        if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
+            let size = Self::byte_view_size(array);
+            if let Some(tracker) = tracker {
+                Self::visit_byte_view(array, tracker);
+            }
+            return Some(size);
+        }
+        if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
+            let size = Self::byte_view_size(array);
+            if let Some(tracker) = tracker {
+                Self::visit_byte_view(array, tracker);
+            }
+            return Some(size);
+        }
+        if let Some(array) = array.as_any().downcast_ref::<FixedSizeListArray>() {
+            let child = if let Some(tracker) = tracker.as_mut() {
+                Self::account_array(array.values().as_ref(), Some(&mut **tracker))?
+            } else {
+                Self::account_array(array.values().as_ref(), None)?
+            };
+            let size = child + Self::null_bytes(array.nulls(), len);
+            if let Some(tracker) = tracker {
+                Self::visit_nulls(array.nulls(), tracker);
+            }
+            return Some(size);
+        }
+        downcast_primitive_array!(
+            array => {
+                let size = Self::primitive_size(array);
+                if let Some(tracker) = tracker {
+                    Self::charge_buffer(array.values().inner(), tracker);
+                    Self::visit_nulls(array.nulls(), tracker);
+                }
+                Some(size)
+            }
+            _ => None
+        )
     }
 
     fn visit_byte_array<T: ByteArrayType>(
